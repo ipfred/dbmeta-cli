@@ -1,6 +1,6 @@
 # dbmeta-cli
 
-只读的数据库表结构查询工具,给 AI agent 和人用。只做一件事:取表的结构(字段、索引、DDL),并在本地缓存成 Markdown。只需要写 `库.表`,工具按 `.dbmeta/routes.json` 里的 库 → 实例 映射自己找到实例。
+只读的数据库表结构与受控数据查询工具,给 AI agent 和人用。核心能力:取表结构(字段、索引、DDL,并在本地缓存成 Markdown);在人工显式开启 `allow_query: true` 的实例上,支持安全抽样(`table sample`)与带 AST + `EXPLAIN` 严格门禁的只读排查 SQL(`query`)。只需要写 `库.表`,工具按 `.dbmeta/routes.json` 里的 库 → 实例 映射自己找到实例。
 
 第一版支持 MySQL 协议(MySQL、MariaDB、TiDB 等)。
 
@@ -59,6 +59,10 @@ dbmeta-cli table get order.t_order   # 之后只写 库.表,不用再指定实�
 | `tls` | 否 | `false`、`preferred`、`true`、`skip-verify`,默认 `preferred` |
 | `env` / `desc` | 否 | 展示用 |
 | `allow_databases` | 否 | 库白名单,不写则不限制 |
+| `allow_query` | 否 | 是否允许 `table sample` 与 `query` 查业务数据,默认 `false`(必须手动在配置文件开启) |
+| `max_scan_rows` | 否 | `query` 的 `EXPLAIN` 最大允许扫描行数,默认 `10000` |
+| `max_limit` | 否 | `table sample` / `query` 单次最大返回行数,默认 `200` |
+| `query_timeout` | 否 | 数据查询超时时长(如 `10s`),默认 `10s` |
 
 字段拼错会直接报错(不接受未知字段)。
 
@@ -104,6 +108,8 @@ dbmeta-cli table get order.t_order   # 之后只写 库.表,不用再指定实�
 | `db sync [实例]` | 读取实例里的库名,写入 routes.json(不写实例 = 全部) | 是 |
 | `db list [--db 库] [--json]` | 查看 库 → 实例 映射 | 否 |
 | `table get <库.表>... [-i 实例]` | 取表结构,可一次多个 | 视缓存 |
+| `table sample <库.表> [-i 实例]` | 安全查看表样例数据(默认 5 条,需 `allow_query: true`) | 是 |
+| `query "<SQL>" [-i 实例]` | 执行受控只读 SQL(AST + EXPLAIN 严格门禁,需 `allow_query: true`) | 是 |
 | `cache list [实例 [库]]` | 列出缓存及是否过期 | 否 |
 | `cache clear <实例> [库 [表]]` | 删除缓存 | 否 |
 | `skill install / uninstall / print` | 管理 AI agent 的 skill | 否 |
@@ -161,6 +167,23 @@ dbmeta-cli table get <库.表>... [-i <实例>] [--refresh | --cached] [--ttl 24
 - `--print-path` 只输出缓存文件路径(每个结果一行),列很多的表可以让 agent 用 Read 工具去读。
 - `--format json`:只有一个结果时是对象,多个结果时是数组(每个元素带 `instance` 字段)。
 
+### `table sample` / `query`(受控查数据)
+
+实例默认关闭查数据能力;必须由用户在 `.dbmeta/config.json` 中手动为指定实例添加 `"allow_query": true`(`instance add` 不提供开启参数,防止 agent 自行提权)。查询结果**不落盘缓存**,默认输出 `--format json`(也支持 `md`、`tsv`),并对单字段长度(默认 200 字符)和二进制列(`<BINARY N bytes>`)做截断保护。
+
+```bash
+# 查看样例数据(默认 -n 5;优先按单列主键 DESC 取最新记录,无单列主键时回退 LIMIT N;拒绝 VIEW)
+dbmeta-cli table sample order.t_order -n 10 --cols id,status,created_at
+
+# 提交只读排查 SQL(支持 -d 指定默认库、-f <文件|->、--explain 只看计划不执行)
+dbmeta-cli query "SELECT id, status FROM order_db.t_order WHERE user_id = 123 LIMIT 20"
+dbmeta-cli query --explain "SELECT id FROM order_db.t_order WHERE user_id = 123 LIMIT 20"
+```
+
+- **多实例路由:** 若只有一个开启 `allow_query` 的实例包含目标库,自动路由到该实例;有多个开启时报错并要求 `-i <实例>` 消歧。
+- **AST 静态校验:** 引入 `dolthub/vitess` MySQL AST 解析器,仅允许单条 `SELECT`/`UNION`/非递归 `CTE`;拒绝写操作、多语句、`FOR UPDATE`/`LOCK IN SHARE MODE`、`INTO OUTFILE/DUMPFILE`、`SLEEP`/`LOAD_FILE` 等危险函数及系统库;非纯单行聚合(如 `COUNT(*)`)必须显式写 `LIMIT 1..max_limit`。
+- **EXPLAIN 严格门禁(硬拦截,无 `--force`):** `query` 一律先执行 `EXPLAIN`,禁止 `ALL`(全表扫描)和 `index`(全索引扫描),且单步与 JOIN 乘积预估扫描行数不得超过 `max_scan_rows`(默认 `10000`)。
+
 ## 退出码
 
 | 码 | 含义 |
@@ -172,18 +195,18 @@ dbmeta-cli table get <库.表>... [-i <实例>] [--refresh | --cached] [--ttl 24
 | 4 | 表不存在或无权限查看 |
 | 5 | `--cached` 缓存未命中 |
 | 6 | 网络或连接失败 |
-| 7 | 不在 `allow_databases` 内 |
+| 7 | 不在 `allow_databases` 内,或实例未开启 `allow_query` |
+| 8 | SQL 静态校验或 `EXPLAIN` 严格门禁拒绝(含 `table sample` 遇到视图) |
 
 ## 安全设计
 
-1. **没有入口。** 没有 `sql`、`exec` 命令,也没有列表、扫描能力。数据库层只有两个方法:`FetchTable(db, table)` 和 `ListDatabases()`(只返回账号可见的库名,用来建立 库 → 实例 映射)。
-2. **标识符校验。** 库名和表名必须匹配 `^[\p{L}\p{N}_$-]{1,64}$`。通配符、反引号、引号、点、空格、路径分隔符、`..` 都被拒绝(退出码 2),缓存路径因此不会被穿越。
-3. **SQL 白名单。** 所有 SQL 是编译期常量:`information_schema.TABLES` / `COLUMNS` / `STATISTICS`(参数化,按 `TABLE_SCHEMA` 和 `TABLE_NAME` 过滤)、`SHOW CREATE TABLE`(标识符已校验)。另有一条无参数的 `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA`(只供 `db sync` 使用,只取库名)、`SELECT VERSION()`、`SELECT 1`(ping)和会话设置语句。不会执行 `SHOW DATABASES`、`SHOW TABLES`,也不会 `SELECT` 业务表。
-4. **不做模糊建议。** 表不存在只返回"未找到",不会列出相似的表名。
-5. **连接加固。** 单连接,`SET SESSION TRANSACTION READ ONLY`,设置语句超时和连接、读写超时。个别服务器(如 TiDB)不支持的设置只会警告,不会失败。
-6. **白名单先于连接。** `allow_databases` 不通过时不会建立连接,缓存读取也一样受限。
-7. **不采集数据。** 只拿结构和估算行数。
-8. **密码从不上命令行。** 没有 `--password` 选项,JDBC 里的密码也会被丢弃。
+1. **查数据默认关闭。** `table sample` 与 `query` 默认全部禁用,必须人工在 `config.json` 显式配置 `"allow_query": true`,且 `instance add` 不提供开启入口。结构查询层(`mysql.go`)的编译期 SQL 白名单与 `TestEveryCallSiteUsesAnAllowlistedConstant` 保持完全隔离不变。
+2. **AST + EXPLAIN 双重硬拦截。** `query` 先经 MySQL AST 解析器校验单条只读 `SELECT` 与显式 `LIMIT`,再经 `EXPLAIN` 严格门禁(禁止 `ALL`/`index`,扫描行数受 `max_scan_rows` 限制),不提供 `--force` 绕过。
+3. **标识符校验。** 库名、表名与 `--cols` 列名必须匹配 `^[\p{L}\p{N}_$-]{1,64}$`,拒绝通配符、反引号、路径穿越等字符(退出码 2)。
+4. **连接加固。** 单连接,`MultiStatements=false`,`SET SESSION TRANSACTION READ ONLY`,设置 `max_execution_time` / `max_statement_time` 与读写超时。
+5. **白名单先于连接。** `allow_databases` 与 `allow_query` 不通过时不会建立连接。
+6. **查询结果不落盘、行宽双限。** `table sample` / `query` 结果只输出到终端或 `-o` 指定文件,不写 `.dbmeta/` 缓存;Go 侧强制截断行数上限与超长单元格。
+7. **密码从不上命令行。** 没有 `--password` 选项,JDBC 里的密码也会被丢弃。
 
 测试里用 `go-sqlmock` 的严格匹配:出现任何白名单之外的 SQL 就失败;另有一个测试扫描源码,确保每个查询调用点都用的是白名单常量。
 
@@ -267,4 +290,4 @@ DBMETA_TEST_DSN='readonly:secret@tcp(127.0.0.1:3306)/' \
   go test ./internal/source/mysql -run Integration -v   # 可选的真实库集成测试,默认跳过
 ```
 
-代码结构:`internal/config`(目录发现、配置读写)、`jdbc`(链接解析)、`routes`(库 → 实例 映射)、`guard`(标识符和白名单)、`source`(接口)、`source/mysql`(实现)、`schema`(模型、hash、Markdown)、`cache`(存取和决策)、`cli`(命令)。
+代码结构:`internal/config`(目录发现、配置读写)、`jdbc`(链接解析)、`routes`(库 → 实例 映射)、`guard`(标识符和白名单)、`sqlguard`(MySQL AST 校验与 EXPLAIN 严格门禁)、`source`(接口)、`source/mysql`(元信息与隔离查询实现)、`schema`(模型、hash、Markdown)、`cache`(存取和决策)、`cli`(命令)。

@@ -17,6 +17,7 @@ import (
 	"dbmeta-cli/internal/config"
 	"dbmeta-cli/internal/schema"
 	"dbmeta-cli/internal/source"
+	"dbmeta-cli/internal/sqlguard"
 )
 
 type fakeSource struct {
@@ -58,12 +59,77 @@ func (f *fakeSource) FetchTable(_ context.Context, db, table string) (*schema.Ta
 	}, nil
 }
 
+type fakeQuerySource struct {
+	h    *harness
+	host string
+}
+
+func (f *fakeQuerySource) Close() error { return nil }
+func (f *fakeQuerySource) Explain(_ context.Context, sqlText string) ([]sqlguard.ExplainRow, error) {
+	f.h.mu.Lock()
+	defer f.h.mu.Unlock()
+	f.h.explained = append(f.h.explained, f.host+":"+sqlText)
+	if f.h.explainErr != nil {
+		return nil, f.h.explainErr
+	}
+	if f.h.explainPlan != nil {
+		return f.h.explainPlan, nil
+	}
+	r := int64(1)
+	return []sqlguard.ExplainRow{{ID: "1", SelectType: "SIMPLE", Table: "t_order", Type: "const", Key: "PRIMARY", Rows: &r}}, nil
+}
+func (f *fakeQuerySource) ExecuteQuery(_ context.Context, sqlText string, maxRows, maxCellLen int) (*source.QueryResult, error) {
+	f.h.mu.Lock()
+	defer f.h.mu.Unlock()
+	f.h.executed = append(f.h.executed, f.host+":"+sqlText)
+	if f.h.queryErr != nil {
+		return nil, f.h.queryErr
+	}
+	if f.h.queryResult != nil {
+		return f.h.queryResult, nil
+	}
+	return &source.QueryResult{
+		Columns:  []string{"id", "status"},
+		Rows:     []map[string]any{{"id": int64(1), "status": "paid"}},
+		RowCount: 1,
+	}, nil
+}
+func (f *fakeQuerySource) SampleTable(_ context.Context, db, table string, opts source.SampleOptions) (*source.SampleResult, error) {
+	f.h.mu.Lock()
+	defer f.h.mu.Unlock()
+	f.h.sampled = append(f.h.sampled, fmt.Sprintf("%s/%s.%s:%d", f.host, db, table, opts.Limit))
+	if f.h.sampleErr != nil {
+		return nil, f.h.sampleErr
+	}
+	if f.h.sampleResult != nil {
+		return f.h.sampleResult, nil
+	}
+	cols := []string{"id", "status"}
+	row := map[string]any{"id": int64(10), "status": "paid"}
+	if len(opts.Columns) > 0 {
+		cols = opts.Columns
+		row = map[string]any{}
+		for _, c := range cols {
+			row[c] = "v_" + c
+		}
+	}
+	return &source.SampleResult{
+		QueryResult: source.QueryResult{
+			Columns:  cols,
+			Rows:     []map[string]any{row},
+			RowCount: 1,
+		},
+		OrderMode: "pk_desc(id)",
+	}, nil
+}
+
 type harness struct {
 	t        *testing.T
 	cwd      string
 	home     string
 	now      time.Time
 	env      *Env
+	stdin    bytes.Buffer
 	stdout   bytes.Buffer
 	stderr   bytes.Buffer
 	opens    int
@@ -74,6 +140,17 @@ type harness struct {
 	comment  string
 	extraCol string
 	environ  map[string]string
+
+	queryOpens   int
+	explained    []string
+	executed     []string
+	sampled      []string
+	explainPlan  []sqlguard.ExplainRow
+	explainErr   error
+	queryResult  *source.QueryResult
+	queryErr     error
+	sampleResult *source.SampleResult
+	sampleErr    error
 
 	// Multi-instance behaviour, keyed by host. Fetches run in parallel, so mu guards the recorders.
 	mu        sync.Mutex
@@ -97,7 +174,7 @@ func newHarness(t *testing.T) *harness {
 	os.MkdirAll(h.cwd, 0o755)
 	os.MkdirAll(h.home, 0o755)
 	h.env = &Env{
-		Stdout: &h.stdout, Stderr: &h.stderr,
+		Stdin: &h.stdin, Stdout: &h.stdout, Stderr: &h.stderr,
 		Getwd:   func() (string, error) { return h.cwd, nil },
 		Getenv:  func(k string) string { return h.environ[k] },
 		HomeDir: func() (string, error) { return h.home, nil },
@@ -113,6 +190,18 @@ func newHarness(t *testing.T) *harness {
 				return nil, err
 			}
 			return &fakeSource{h, inst.Host}, nil
+		},
+		OpenQuery: func(_ context.Context, inst *config.Instance, _ string, _ func(string, ...any)) (source.QuerySource, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.queryOpens++
+			if h.openErr != nil {
+				return nil, h.openErr
+			}
+			if err := h.openErrs[inst.Host]; err != nil {
+				return nil, err
+			}
+			return &fakeQuerySource{h, inst.Host}, nil
 		},
 	}
 	return h
@@ -619,10 +708,16 @@ func TestVersionAndHelp(t *testing.T) {
 	if out := h.mustRun("table", "get", "-h"); !strings.Contains(out, "--refresh") {
 		t.Errorf("%s", out)
 	}
+	if out := h.mustRun("table", "sample", "-h"); !strings.Contains(out, "--cols") {
+		t.Errorf("%s", out)
+	}
+	if out := h.mustRun("query", "-h"); !strings.Contains(out, "--explain") {
+		t.Errorf("%s", out)
+	}
 	if h.run("bogus") != ExitUsage {
 		t.Error("unknown command should be a usage error")
 	}
-	for _, banned := range []string{"sql", "exec", "query", "databases", "tables"} {
+	for _, banned := range []string{"sql", "exec", "databases", "tables"} {
 		if code := h.run(banned); code != ExitUsage {
 			t.Errorf("command %q must not exist (exit %d)", banned, code)
 		}
@@ -636,6 +731,7 @@ func TestExitCodeMapping(t *testing.T) {
 		fmt.Errorf("w: %w", source.ErrNotFound):    ExitNotFound,
 		fmt.Errorf("w: %w", source.ErrConn):        ExitNetwork,
 		fmt.Errorf("w: %w", config.ErrNotFound):    ExitUsage,
+		fmt.Errorf("w: %w", sqlguard.ErrRejected):  ExitQueryRejected,
 		&CodedError{Code: 42, Err: errors.New("")}: 42,
 	}
 	for err, want := range cases {

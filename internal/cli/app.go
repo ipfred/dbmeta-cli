@@ -19,6 +19,7 @@ import (
 	"dbmeta-cli/internal/guard"
 	"dbmeta-cli/internal/source"
 	"dbmeta-cli/internal/source/mysql"
+	"dbmeta-cli/internal/sqlguard"
 )
 
 // Version is overridden at build time with -ldflags "-X dbmeta-cli/internal/cli.Version=...".
@@ -33,9 +34,10 @@ const (
 	ExitUsage      = 2 // arguments, identifiers, instance or config problems
 	ExitAuth       = 3 // empty password or authentication failure
 	ExitNotFound   = 4 // table missing or not visible to the account
-	ExitCacheMiss  = 5 // --cached with no cache entry
-	ExitNetwork    = 6 // network or connection failure
-	ExitNotAllowed = 7 // database outside allow_databases
+	ExitCacheMiss     = 5 // --cached with no cache entry
+	ExitNetwork       = 6 // network or connection failure
+	ExitNotAllowed    = 7 // database outside allow_databases or allow_query disabled
+	ExitQueryRejected = 8 // SQL or EXPLAIN rejected by safety guard
 )
 
 // CodedError carries a specific process exit code.
@@ -69,24 +71,30 @@ func exitCode(err error) int {
 		return ExitCacheMiss
 	case errors.Is(err, source.ErrConn):
 		return ExitNetwork
+	case errors.Is(err, sqlguard.ErrRejected):
+		return ExitQueryRejected
 	}
 	return ExitError
 }
 
 // Env is everything a command touches outside its own arguments, so tests can swap it.
 type Env struct {
+	Stdin   io.Reader
 	Stdout  io.Writer
 	Stderr  io.Writer
 	Getwd   func() (string, error)
 	Getenv  func(string) string
 	HomeDir func() (string, error)
 	Now     func() time.Time
-	// Open connects to an instance. The only implementation reads table structure.
+	// Open connects to an instance to read table structure.
 	Open func(ctx context.Context, inst *config.Instance, warn func(string, ...any)) (source.Source, error)
+	// OpenQuery connects to an instance for guarded read-only data queries.
+	OpenQuery func(ctx context.Context, inst *config.Instance, defaultDB string, warn func(string, ...any)) (source.QuerySource, error)
 }
 
 func DefaultEnv() *Env {
 	return &Env{
+		Stdin:   os.Stdin,
 		Stdout:  os.Stdout,
 		Stderr:  os.Stderr,
 		Getwd:   os.Getwd,
@@ -95,6 +103,9 @@ func DefaultEnv() *Env {
 		Now:     time.Now,
 		Open: func(ctx context.Context, inst *config.Instance, warn func(string, ...any)) (source.Source, error) {
 			return mysql.Open(ctx, inst, mysql.Options{Warn: warn})
+		},
+		OpenQuery: func(ctx context.Context, inst *config.Instance, defaultDB string, warn func(string, ...any)) (source.QuerySource, error) {
+			return mysql.OpenQuery(ctx, inst, defaultDB, mysql.Options{Warn: warn})
 		},
 	}
 }
@@ -127,12 +138,13 @@ func (c *Command) matches(name string) bool {
 func newRoot() *Command {
 	return &Command{
 		Name:  binName,
-		Short: "只读的数据库表结构查询工具",
-		Usage: "用法: dbmeta-cli <命令> [参数]\n\n只取表结构(字段、索引、DDL)和实例里的库名,带本地缓存。没有执行任意 SQL 的入口。\n请始终使用只读数据库账号。",
+		Short: "只读的数据库表结构与受控数据查询工具",
+		Usage: "用法: dbmeta-cli <命令> [参数]\n\n取表结构(字段、索引、DDL,带本地缓存),并在显式开启 allow_query 的实例上支持\ntable sample / query 受控只读查询(AST + EXPLAIN 严格门禁)。\n请始终使用只读数据库账号。",
 		Sub: []*Command{
 			initCommand(),
 			instanceCommand(),
 			tableCommand(),
+			queryCommand(),
 			dbCommand(),
 			cacheCommand(),
 			skillCommand(),

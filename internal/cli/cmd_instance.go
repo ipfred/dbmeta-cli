@@ -124,10 +124,15 @@ func runInstanceAdd(_ context.Context, env *Env, args []string) error {
 		if !*force {
 			return usageErr("实例 %q 已存在,如需覆盖请加 --force", name)
 		}
-		// Keep the password only when the target is unchanged, so a typo'd
-		// --force can never send an old credential to a different server.
+		// Keep the password and query settings only when the target is unchanged,
+		// so a typo'd --force can never send old credentials or grant query access
+		// to a different server.
 		if existing.Host == inst.Host && existing.EffectivePort() == inst.EffectivePort() && existing.User == inst.User {
 			inst.Password, keptPassword = existing.Password, existing.Password != ""
+			inst.AllowQuery = existing.AllowQuery
+			inst.MaxScanRows = existing.MaxScanRows
+			inst.MaxLimit = existing.MaxLimit
+			inst.QueryTimeout = existing.QueryTimeout
 		}
 	}
 	cfg.Instances[name] = inst
@@ -206,6 +211,7 @@ type instanceRow struct {
 	Env             string   `json:"env"`
 	Desc            string   `json:"desc"`
 	AllowDatabases  []string `json:"allow_databases"`
+	AllowQuery      bool     `json:"allow_query"`
 	PasswordSet     bool     `json:"password_set"`
 	CachedDatabases int      `json:"cached_databases"`
 	CachedTables    int      `json:"cached_tables"`
@@ -238,7 +244,7 @@ func runInstanceList(_ context.Context, env *Env, args []string) error {
 		}
 		rows = append(rows, instanceRow{
 			Name: name, Host: i.Host, Port: i.EffectivePort(), User: i.User, TLS: i.EffectiveTLS(),
-			Env: i.Env, Desc: i.Desc, AllowDatabases: allow, PasswordSet: i.Password != "",
+			Env: i.Env, Desc: i.Desc, AllowDatabases: allow, AllowQuery: i.AllowQuery, PasswordSet: i.Password != "",
 			CachedDatabases: dbs, CachedTables: tabs,
 		})
 	}
@@ -256,18 +262,22 @@ func runInstanceList(_ context.Context, env *Env, args []string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(env.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "名称\t地址\t用户\tENV\t说明\t库白名单\t密码\t本地缓存")
+	fmt.Fprintln(tw, "名称\t地址\t用户\tENV\t说明\t库白名单\t查数据\t密码\t本地缓存")
 	for _, r := range rows {
 		allow := "不限"
 		if len(r.AllowDatabases) > 0 {
 			allow = strings.Join(r.AllowDatabases, ",")
 		}
+		aq := "关闭"
+		if r.AllowQuery {
+			aq = "允许"
+		}
 		pw := "未填写"
 		if r.PasswordSet {
 			pw = "已填写"
 		}
-		fmt.Fprintf(tw, "%s\t%s:%d\t%s\t%s\t%s\t%s\t%s\t%d 库 / %d 表\n",
-			r.Name, r.Host, r.Port, orDash(r.User), orDash(r.Env), orDash(r.Desc), allow, pw, r.CachedDatabases, r.CachedTables)
+		fmt.Fprintf(tw, "%s\t%s:%d\t%s\t%s\t%s\t%s\t%s\t%s\t%d 库 / %d 表\n",
+			r.Name, r.Host, r.Port, orDash(r.User), orDash(r.Env), orDash(r.Desc), allow, aq, pw, r.CachedDatabases, r.CachedTables)
 	}
 	return tw.Flush()
 }

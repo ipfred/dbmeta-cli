@@ -16,6 +16,7 @@ import (
 	"dbmeta-cli/internal/routes"
 	"dbmeta-cli/internal/schema"
 	"dbmeta-cli/internal/source"
+	"dbmeta-cli/internal/sqlguard"
 )
 
 const tableUsage = `用法: dbmeta-cli table get <库.表>... [选项]
@@ -44,13 +45,28 @@ const tableUsage = `用法: dbmeta-cli table get <库.表>... [选项]
 
 部分表取不到时,能取到的照常输出,取不到的写在 stderr,退出码取最严重的一个(3 认证 > 6 网络 > 4 不存在 > 5 无缓存)。`
 
+const sampleUsage = `用法: dbmeta-cli table sample <库.表> [选项]
+
+在显式开启 allow_query 的实例上安全查看表样例数据(结果不落盘缓存)。
+优先按单列主键 DESC 取最新 N 条,无单列主键时回退为 LIMIT N;拒绝视图(VIEW)。
+
+选项:
+  -i, --instance <实例>  指定实例(多实例均有该库时必须指定)
+  -n, --limit <N>        取样条数,默认 5(上限受实例 max_limit 限制,默认 200)
+  --cols <a,b,c>         只返回指定列(逗号分隔)
+  --max-cell-len <N>     单字段最大字符数(超长截断),默认 200
+  --format json|md|tsv   输出格式,默认 json
+  -o <文件>              写到指定文件而不是 stdout
+  --dir <目录>           ` + dirFlagHelp
+
 func tableCommand() *Command {
 	return &Command{
 		Name:  "table",
-		Short: "查看表结构",
-		Usage: "用法: dbmeta-cli table get <库.表>... [-i 实例]",
+		Short: "查看表结构与安全抽样",
+		Usage: "用法: dbmeta-cli table <get|sample> <库.表>... [-i 实例]",
 		Sub: []*Command{
 			{Name: "get", Short: "获取表结构(可一次多个 库.表)", Usage: tableUsage, Run: runTableGet},
+			{Name: "sample", Short: "安全查看表样例数据(默认按主键倒序)", Usage: sampleUsage, Run: runTableSample},
 		},
 	}
 }
@@ -455,4 +471,112 @@ func formatDuration(d time.Duration) string {
 	default:
 		return fmt.Sprintf("%dm", d/time.Minute)
 	}
+}
+
+func runTableSample(ctx context.Context, env *Env, args []string) error {
+	fs := flag.NewFlagSet("table sample", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	var instFlag string
+	fs.StringVar(&instFlag, "instance", "", "")
+	fs.StringVar(&instFlag, "i", "", "")
+	var limit int
+	fs.IntVar(&limit, "limit", config.DefaultSampleLimit, "")
+	fs.IntVar(&limit, "n", config.DefaultSampleLimit, "")
+	colsFlag := fs.String("cols", "", "")
+	maxCellLen := fs.Int("max-cell-len", config.DefaultMaxCellLen, "")
+	format := fs.String("format", "json", "")
+	outFile := fs.String("o", "", "")
+
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usageErr("需要且仅接受一个 库.表 参数\n\n%s", sampleUsage)
+	}
+	refs, err := parseRefs(pos)
+	if err != nil {
+		return err
+	}
+	ref := refs[0]
+
+	if err := validateOutputFlags(*format, *maxCellLen); err != nil {
+		return err
+	}
+	if limit < 1 {
+		return usageErr("-n/--limit 必须 >= 1")
+	}
+	if instFlag != "" {
+		if err := guard.InstanceName(instFlag); err != nil {
+			return err
+		}
+	}
+
+	var cols []string
+	if strings.TrimSpace(*colsFlag) != "" {
+		seen := map[string]bool{}
+		for _, part := range strings.Split(*colsFlag, ",") {
+			c := strings.TrimSpace(part)
+			if c == "" {
+				continue
+			}
+			if err := guard.Ident("列名", c); err != nil {
+				return err
+			}
+			if !seen[c] {
+				seen[c] = true
+				cols = append(cols, c)
+			}
+		}
+		if len(cols) == 0 {
+			return usageErr("--cols 不能为空")
+		}
+	}
+
+	p, err := loadProject(env, *dir)
+	if err != nil {
+		return err
+	}
+	instName, inst, err := resolveQueryInstance(ctx, env, p, []string{ref.db}, instFlag)
+	if err != nil {
+		return err
+	}
+	if maxLim := inst.EffectiveMaxLimit(); limit > maxLim {
+		return fmt.Errorf("%w: 抽样条数 %d 超过实例上限 %d", sqlguard.ErrRejected, limit, maxLim)
+	}
+	if err := requireCredentials(p, instName, inst); err != nil {
+		return err
+	}
+	qTimeout, err := inst.EffectiveQueryTimeout()
+	if err != nil {
+		return usageErr("%v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, qTimeout+10*time.Second)
+	defer cancel()
+
+	src, err := env.OpenQuery(ctx, inst, ref.db, env.warn)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	start := env.Now()
+	sr, err := src.SampleTable(ctx, ref.db, ref.table, source.SampleOptions{
+		Limit:      limit,
+		Columns:    cols,
+		MaxCellLen: *maxCellLen,
+	})
+	if err != nil {
+		return err
+	}
+	elapsed := env.Now().Sub(start)
+	env.logf("instance=%s, table=%s, order=%s, returned=%d, elapsed=%s, truncated_cells=%d",
+		instName, ref, sr.OrderMode, sr.RowCount, elapsed.Round(time.Millisecond), sr.TruncatedCells)
+
+	body, err := formatQueryOutput(instName, sr.OrderMode, &sr.QueryResult, nil, *format)
+	if err != nil {
+		return err
+	}
+	return writeOutputBytes(env, body, *outFile)
 }

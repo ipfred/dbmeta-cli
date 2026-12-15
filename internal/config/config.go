@@ -28,6 +28,12 @@ const (
 	EnvDir         = "DBMETA_DIR"
 	gitignoreName  = ".gitignore"
 	configFileMode = 0o600
+
+	DefaultMaxScanRows  int64 = 10000
+	DefaultMaxLimit           = 200
+	DefaultSampleLimit        = 5
+	DefaultQueryTimeout       = 10 * time.Second
+	DefaultMaxCellLen         = 200
 )
 
 // ErrNotFound means no .dbmeta/config.json exists (exit code 2, hint: run init).
@@ -44,6 +50,40 @@ type Instance struct {
 	Env            string   `json:"env,omitempty"`
 	Desc           string   `json:"desc,omitempty"`
 	AllowDatabases []string `json:"allow_databases,omitempty"`
+
+	// Data query controls (opt-in, default disabled).
+	AllowQuery   bool   `json:"allow_query,omitempty"`
+	MaxScanRows  int64  `json:"max_scan_rows,omitempty"`
+	MaxLimit     int    `json:"max_limit,omitempty"`
+	QueryTimeout string `json:"query_timeout,omitempty"`
+}
+
+func (i *Instance) EffectiveMaxScanRows() int64 {
+	if i.MaxScanRows <= 0 {
+		return DefaultMaxScanRows
+	}
+	return i.MaxScanRows
+}
+
+func (i *Instance) EffectiveMaxLimit() int {
+	if i.MaxLimit <= 0 {
+		return DefaultMaxLimit
+	}
+	return i.MaxLimit
+}
+
+func (i *Instance) EffectiveQueryTimeout() (time.Duration, error) {
+	if strings.TrimSpace(i.QueryTimeout) == "" {
+		return DefaultQueryTimeout, nil
+	}
+	d, err := ParseTTL(i.QueryTimeout)
+	if err != nil {
+		return 0, fmt.Errorf("query_timeout: %w", err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("query_timeout %q 必须大于 0", i.QueryTimeout)
+	}
+	return d, nil
 }
 
 func (i *Instance) EffectivePort() int {
@@ -248,6 +288,17 @@ func (i *Instance) Validate() error {
 	}
 	for _, db := range i.AllowDatabases {
 		if err := guard.Ident("allow_databases 中的库名", db); err != nil {
+			return err
+		}
+	}
+	if i.MaxScanRows < 0 {
+		return fmt.Errorf("max_scan_rows %d 不能为负数", i.MaxScanRows)
+	}
+	if i.MaxLimit < 0 {
+		return fmt.Errorf("max_limit %d 不能为负数", i.MaxLimit)
+	}
+	if i.QueryTimeout != "" {
+		if _, err := i.EffectiveQueryTimeout(); err != nil {
 			return err
 		}
 	}

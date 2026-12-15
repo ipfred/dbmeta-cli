@@ -75,8 +75,12 @@ func TestLoadRejects(t *testing.T) {
 		"bad tls":       `{"instances":{"a":{"host":"h","user":"u","password":"","tls":"maybe"}}}`,
 		"bad port":      `{"instances":{"a":{"host":"h","port":70000,"user":"u","password":""}}}`,
 		"bad ttl":       `{"ttl":"soon","instances":{}}`,
-		"bad allow db":  `{"instances":{"a":{"host":"h","user":"u","password":"","allow_databases":["a.b"]}}}`,
-		"trailing":      `{"instances":{}} {}`,
+		"bad allow db":      `{"instances":{"a":{"host":"h","user":"u","password":"","allow_databases":["a.b"]}}}`,
+		"neg max_scan_rows": `{"instances":{"a":{"host":"h","user":"u","password":"","max_scan_rows":-1}}}`,
+		"neg max_limit":     `{"instances":{"a":{"host":"h","user":"u","password":"","max_limit":-5}}}`,
+		"zero timeout":      `{"instances":{"a":{"host":"h","user":"u","password":"","query_timeout":"0"}}}`,
+		"bad timeout":       `{"instances":{"a":{"host":"h","user":"u","password":"","query_timeout":"fast"}}}`,
+		"trailing":          `{"instances":{}} {}`,
 		"not json":      `nope`,
 	}
 	for name, body := range cases {
@@ -191,5 +195,21 @@ func TestInstanceHelpers(t *testing.T) {
 	}
 	if (&Instance{Host: "::1", Port: 1}).Addr() != "[::1]:1" {
 		t.Error("ipv6 addr")
+	}
+	if i.AllowQuery {
+		t.Error("allow_query must default to false")
+	}
+	if i.EffectiveMaxScanRows() != DefaultMaxScanRows || i.EffectiveMaxLimit() != DefaultMaxLimit {
+		t.Errorf("defaults: %d %d", i.EffectiveMaxScanRows(), i.EffectiveMaxLimit())
+	}
+	if d, err := i.EffectiveQueryTimeout(); err != nil || d != DefaultQueryTimeout {
+		t.Errorf("default query timeout: %v %v", d, err)
+	}
+	custom := &Instance{Host: "h", AllowQuery: true, MaxScanRows: 5000, MaxLimit: 50, QueryTimeout: "25s"}
+	if custom.EffectiveMaxScanRows() != 5000 || custom.EffectiveMaxLimit() != 50 {
+		t.Errorf("custom limits: %d %d", custom.EffectiveMaxScanRows(), custom.EffectiveMaxLimit())
+	}
+	if d, err := custom.EffectiveQueryTimeout(); err != nil || d != 25*time.Second {
+		t.Errorf("custom query timeout: %v %v", d, err)
 	}
 }
